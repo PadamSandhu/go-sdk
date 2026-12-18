@@ -180,6 +180,18 @@ type ClientOptions struct {
 	PromptListChangedHandler   func(context.Context, *PromptListChangedRequest)
 	ResourceListChangedHandler func(context.Context, *ResourceListChangedRequest)
 	ResourceUpdatedHandler     func(context.Context, *ResourceUpdatedNotificationRequest)
+	// ResourceSubscriptionEndedHandler, if non-nil, is called on sessions negotiated
+	// at protocol version 2026-07-28 or later when the subscriptions/listen stream
+	// backing a [ClientSession.Subscribe] call ends for a reason other than a
+	// client-initiated [ClientSession.Unsubscribe] or [ClientSession.Close].
+	// Calls to [ClientSession.Subscribe] concurrent with or after
+	// [ClientSession.Close] also do not invoke the handler.
+	//
+	// The subscription entry is cleared before the handler runs, so the handler
+	// may call [ClientSession.Subscribe] on req.Session to re-establish it. The SDK
+	// does not resubscribe automatically. The context passed to the handler is
+	// cancelled when req.Session is closed via [ClientSession.Close].
+	ResourceSubscriptionEndedHandler func(context.Context, *ResourceSubscriptionEndedRequest)
 	// LoggingMessageHandler handles incoming notifications/message
 	// notifications from the server.
 	//
@@ -207,6 +219,19 @@ type ClientOptions struct {
 	KeepAliveFailureThreshold int
 }
 
+// ResourceSubscriptionEndedRequest describes a resource subscription whose
+// SEP-2575 subscriptions/listen stream ended without a client-initiated
+// [ClientSession.Unsubscribe] or [ClientSession.Close].
+type ResourceSubscriptionEndedRequest struct {
+	// Session is the client session whose resource subscription ended.
+	Session *ClientSession
+	// URI is the resource URI passed to [ClientSession.Subscribe].
+	URI string
+	// Err is the error that ended the subscriptions/listen stream, or nil if
+	// the server ended the stream with a normal result.
+	Err error
+}
+
 // toolContextKeyType is the context key type for passing tool definitions
 // from CallTool to the transport layer.
 type toolContextKeyType struct{}
@@ -217,7 +242,15 @@ var toolContextKey = toolContextKeyType{}
 // be connected using [connect].
 func (c *Client) bind(mcpConn Connection, conn *jsonrpc2.Connection, state *clientSessionState, onClose func()) *ClientSession {
 	assert(mcpConn != nil && conn != nil, "nil connection")
-	cs := &ClientSession{conn: conn, mcpConn: mcpConn, client: c, onClose: onClose}
+	closeCtx, closeCancel := context.WithCancel(context.Background())
+	cs := &ClientSession{
+		conn:        conn,
+		mcpConn:     mcpConn,
+		client:      c,
+		onClose:     onClose,
+		closeCtx:    closeCtx,
+		closeCancel: closeCancel,
+	}
 	if state != nil {
 		cs.state = *state
 	}
@@ -477,6 +510,8 @@ type ClientSession struct {
 
 	conn            *jsonrpc2.Connection
 	client          *Client
+	closeCtx        context.Context
+	closeCancel     context.CancelFunc
 	keepaliveCancel context.CancelFunc
 	listenCancel    context.CancelFunc
 	mcpConn         Connection
@@ -592,12 +627,15 @@ func (cs *ClientSession) ID() string {
 //
 // Close is idempotent and concurrency safe.
 func (cs *ClientSession) Close() error {
-	// Note: keepaliveCancel access is safe without a mutex because:
-	// 1. keepaliveCancel is only written once during Client.Connect (through startKeepalive),
-	//    which happens before any code that may call Close from another goroutine
+	// Note: closeCancel and keepaliveCancel accesses are safe without a mutex because:
+	// 1. closeCancel is initialized in Client.bind and keepaliveCancel is written once
+	//    during Client.Connect, before any code can call Close from another goroutine
 	// 2. context.CancelFunc is safe to call multiple times and from multiple goroutines
-	// 3. The keepalive goroutine calls Close on ping failure, but this is safe since
+	// 3. The keepalive goroutine calls Close on ping failure, which is safe since
 	//    Close is idempotent and conn.Close() handles concurrent calls correctly
+	if cs.closeCancel != nil {
+		cs.closeCancel()
+	}
 	if cs.keepaliveCancel != nil {
 		cs.keepaliveCancel()
 	}
@@ -1437,8 +1475,17 @@ func (cs *ClientSession) Complete(ctx context.Context, params *CompleteParams) (
 	return handleSend[*CompleteResult](ctx, methodComplete, newClientRequest(cs, orZero[Params](params)))
 }
 
-// Subscribe sends a "resources/subscribe" request to the server, asking for
-// notifications when the specified resource changes.
+// Subscribe asks the server for notifications when the resource at params.URI
+// changes.
+//
+// On sessions negotiated below protocol version 2026-07-28, Subscribe sends a
+// "resources/subscribe" request and returns its error, if any.
+//
+// On sessions negotiated at protocol version 2026-07-28 or later (SEP-2575),
+// Subscribe opens a background "subscriptions/listen" stream for params.URI and
+// returns without waiting for the server's response; repeated calls for an
+// active URI are no-ops. Set [ClientOptions.ResourceSubscriptionEndedHandler]
+// to observe when that stream is rejected or ends.
 func (cs *ClientSession) Subscribe(ctx context.Context, params *SubscribeParams) error {
 	if !cs.usesNewProtocol() {
 		_, err := handleSend[*emptyResult](ctx, methodSubscribe, newClientRequest(cs, orZero[Params](params)))
@@ -1458,7 +1505,11 @@ func (cs *ClientSession) Subscribe(ctx context.Context, params *SubscribeParams)
 	if cs.resourceSubs == nil {
 		cs.resourceSubs = make(map[string]*resourceSub)
 	}
-	listenCtx, cancel := context.WithCancel(context.Background())
+	parentCtx := cs.closeCtx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	listenCtx, cancel := context.WithCancel(parentCtx)
 	cs.nextResourceSubGen++
 	gen := cs.nextResourceSubGen
 	cs.resourceSubs[uri] = &resourceSub{cancel: cancel, gen: gen}
@@ -1471,7 +1522,10 @@ func (cs *ClientSession) Subscribe(ctx context.Context, params *SubscribeParams)
 			ResourceSubscriptions: []string{uri},
 		},
 	}
-	go cs.awaitSubscriptionsListen(listenCtx, subscribeParams, &gen)
+	go func() {
+		defer cancel()
+		cs.awaitSubscriptionsListen(listenCtx, subscribeParams, &gen)
+	}()
 	return nil
 }
 
@@ -1484,25 +1538,43 @@ func (cs *ClientSession) Subscribe(ctx context.Context, params *SubscribeParams)
 // "terminated" error, or any jsonrpc error, all while listenCtx is not
 // cancelled — the resourceSubs entries for the stream's resource URIs are
 // cleared so that a later bare Subscribe re-opens the stream instead of
-// no-oping. An entry is only removed if it still carries generation gen, which
-// guards an Unsubscribe→Subscribe race and a re-subscribe from inside a
-// callback. The SDK does not auto-resubscribe: a revoked URI would hot-loop, so
-// reopening is left to the application calling Subscribe again. Connect passes
-// a nil gen for its list-changed listen, which owns no resource entries, so
-// its end clears nothing.
+// no-oping, and [ClientOptions.ResourceSubscriptionEndedHandler] is invoked
+// without holding internal session locks. An entry is only removed (and the
+// handler is only called) if it still carries generation gen, which guards an
+// Unsubscribe→Subscribe race and a re-subscribe from inside the callback. The
+// SDK does not auto-resubscribe: a revoked URI would hot-loop, so reopening is
+// left to the application calling Subscribe again. Connect passes a nil gen for
+// its list-changed listen, which owns no resource entries, so its end clears
+// nothing and does not invoke the handler.
 func (cs *ClientSession) awaitSubscriptionsListen(listenCtx context.Context, params *SubscriptionsListenParams, gen *uint64) {
-	_ = cs.subscriptionsListen(listenCtx, params)
-	if listenCtx.Err() != nil {
-		// Client-initiated teardown: Unsubscribe already removed the entry (and
-		// cancelAllResourceSubscriptions nils the whole map on Close), so there
-		// is nothing to clear.
-		return
-	}
+	err := cs.subscriptionsListen(listenCtx, params)
 	if gen == nil || params.Notifications == nil {
 		return
 	}
+	if listenCtx.Err() != nil {
+		// Client-initiated teardown: Unsubscribe already removed the entry, and
+		// Close cancels closeCtx and sweeps resourceSubs. Clear any entry added
+		// concurrently with Close so nothing stale remains.
+		for _, uri := range params.Notifications.ResourceSubscriptions {
+			cs.clearResourceSubIfGen(uri, *gen)
+		}
+		return
+	}
+	hctx := cs.closeCtx
+	if hctx == nil {
+		hctx = context.Background()
+	}
 	for _, uri := range params.Notifications.ResourceSubscriptions {
-		cs.clearResourceSubIfGen(uri, *gen)
+		if !cs.clearResourceSubIfGen(uri, *gen) || hctx.Err() != nil {
+			continue
+		}
+		if h := cs.client.opts.ResourceSubscriptionEndedHandler; h != nil {
+			h(hctx, &ResourceSubscriptionEndedRequest{
+				Session: cs,
+				URI:     uri,
+				Err:     err,
+			})
+		}
 	}
 }
 

@@ -5414,6 +5414,202 @@ func TestResourceSubscriptions_GenGuard(t *testing.T) {
 	}
 }
 
+func TestResourceSubscriptionEndedHandler(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		graceful bool
+	}{
+		{name: "graceful", graceful: true},
+		{name: "abrupt", graceful: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			subCh := make(chan string, 8)
+			unsubCh := make(chan string, 8)
+			server := resourceSubServer(t, subCh, unsubCh)
+			drop := newListenDropServer(t, "file:///r1", server)
+			drop.arm(tc.graceful)
+			httpServer := httptest.NewServer(drop)
+
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+
+			ended := make(chan *ResourceSubscriptionEndedRequest, 2)
+			c := NewClient(testImpl, &ClientOptions{
+				ResourceSubscriptionEndedHandler: func(hctx context.Context, req *ResourceSubscriptionEndedRequest) {
+					_ = req.Session.Subscribe(hctx, &SubscribeParams{URI: req.URI})
+					ended <- req
+				},
+			})
+			cs, err := c.Connect(ctx, &StreamableClientTransport{Endpoint: httpServer.URL, DisableStandaloneSSE: true},
+				&ClientSessionOptions{ProtocolVersion: protocolVersion20260728})
+			if err != nil {
+				t.Fatalf("connect: %v", err)
+			}
+			t.Cleanup(func() {
+				cs.Close()
+				httpServer.CloseClientConnections()
+				httpServer.Close()
+			})
+
+			if err := cs.Subscribe(ctx, &SubscribeParams{URI: "file:///r1"}); err != nil {
+				t.Fatalf("subscribe: %v", err)
+			}
+
+			select {
+			case got := <-ended:
+				if got.Session != cs || got.URI != "file:///r1" {
+					t.Fatalf("got (%p, %q), want (%p, file:///r1)", got.Session, got.URI, cs)
+				}
+				if tc.graceful && got.Err != nil {
+					t.Fatalf("graceful end reported Err = %v, want nil", got.Err)
+				}
+				if !tc.graceful && got.Err == nil {
+					t.Fatal("abrupt drop reported nil Err, want non-nil")
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("timed out waiting for ResourceSubscriptionEndedHandler")
+			}
+
+			select {
+			case got := <-subCh:
+				if got != "file:///r1" {
+					t.Fatalf("re-subscribe URI = %q, want file:///r1", got)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("timed out waiting for re-entrant Subscribe to reach server")
+			}
+		})
+	}
+
+	t.Run("server refusal", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		server := NewServer(testImpl, &ServerOptions{
+			SubscribeHandler: func(_ context.Context, req *SubscribeRequest) error {
+				return ResourceNotFoundError(req.Params.URI)
+			},
+			UnsubscribeHandler: func(context.Context, *UnsubscribeRequest) error { return nil },
+		})
+		server.AddResource(&Resource{URI: "file:///allowed", Name: "allowed"}, nil)
+		ended := make(chan *ResourceSubscriptionEndedRequest, 1)
+		client := NewClient(testImpl, &ClientOptions{
+			ResourceSubscriptionEndedHandler: func(_ context.Context, req *ResourceSubscriptionEndedRequest) {
+				ended <- req
+			},
+		})
+		ct, st := NewInMemoryTransports()
+		ss, err := server.Connect(ctx, st, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ss.Close()
+		cs, err := client.Connect(ctx, ct, &ClientSessionOptions{ProtocolVersion: protocolVersion20260728})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cs.Close()
+
+		if err := cs.Subscribe(ctx, &SubscribeParams{URI: "file:///denied"}); err != nil {
+			t.Fatalf("subscribe: %v", err)
+		}
+		select {
+		case got := <-ended:
+			var wireErr *jsonrpc.Error
+			if got.URI != "file:///denied" || !errors.As(got.Err, &wireErr) {
+				t.Fatalf("got URI=%q Err=%v, want file:///denied and *jsonrpc.Error", got.URI, got.Err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for refusal callback")
+		}
+	})
+}
+
+func TestResourceSubscriptionEndedHandler_NotCalledOnClientTeardown(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	subCh := make(chan string, 4)
+	unsubCh := make(chan string, 4)
+	server := resourceSubServer(t, subCh, unsubCh)
+
+	var calls atomic.Int32
+	client := NewClient(testImpl, &ClientOptions{
+		ResourceSubscriptionEndedHandler: func(context.Context, *ResourceSubscriptionEndedRequest) {
+			calls.Add(1)
+		},
+	})
+	ct, st := NewInMemoryTransports()
+	ss, err := server.Connect(ctx, st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ss.Close()
+	cs, err := client.Connect(ctx, ct, &ClientSessionOptions{ProtocolVersion: protocolVersion20260728})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, uri := range []string{"file:///r1", "file:///r2"} {
+		if err := cs.Subscribe(ctx, &SubscribeParams{URI: uri}); err != nil {
+			t.Fatalf("subscribe %s: %v", uri, err)
+		}
+		<-subCh
+	}
+	if err := cs.Unsubscribe(ctx, &UnsubscribeParams{URI: "file:///r1"}); err != nil {
+		t.Fatalf("unsubscribe: %v", err)
+	}
+	<-unsubCh
+	if err := cs.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	if got := calls.Load(); got != 0 {
+		t.Fatalf("handler called %d times on client Unsubscribe/Close, want 0", got)
+	}
+}
+
+func TestResourceSubscriptionEndedHandler_SessionCloseCancelsContext(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	server := NewServer(testImpl, &ServerOptions{
+		SubscribeHandler: func(_ context.Context, req *SubscribeRequest) error {
+			return ResourceNotFoundError(req.Params.URI)
+		},
+		UnsubscribeHandler: func(context.Context, *UnsubscribeRequest) error { return nil },
+	})
+	server.AddResource(&Resource{URI: "file:///allowed", Name: "allowed"}, nil)
+	entered := make(chan struct{})
+	cancelled := make(chan struct{})
+	client := NewClient(testImpl, &ClientOptions{
+		ResourceSubscriptionEndedHandler: func(hctx context.Context, _ *ResourceSubscriptionEndedRequest) {
+			close(entered)
+			<-hctx.Done()
+			close(cancelled)
+		},
+	})
+	ct, st := NewInMemoryTransports()
+	ss, err := server.Connect(ctx, st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ss.Close()
+	cs, err := client.Connect(ctx, ct, &ClientSessionOptions{ProtocolVersion: protocolVersion20260728})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cs.Subscribe(ctx, &SubscribeParams{URI: "file:///r1"}); err != nil {
+		t.Fatal(err)
+	}
+	<-entered
+	_ = cs.Close()
+	select {
+	case <-cancelled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("handler context was not cancelled by ClientSession.Close")
+	}
+}
+
 func TestCustomMethodRegistrationPreservesReaders(t *testing.T) {
 	c := NewClient(testImpl, nil)
 	session := &ClientSession{client: c}
